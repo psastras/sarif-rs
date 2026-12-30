@@ -3,6 +3,7 @@ use anyhow::Result;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::convert::TryFrom;
 use std::convert::TryInto;
 use std::io::{BufRead, Write};
@@ -111,6 +112,29 @@ fn parse_clang_tidy_line(
   None
 }
 
+fn rule_descriptor(id: &str) -> Option<sarif::ReportingDescriptor> {
+  // Static analyzer checks use a two-part module name and dotted check names.
+  static CHECK: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+      r"^(clang-analyzer|[a-z0-9]+)-([a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*)$",
+    )
+    .unwrap()
+  });
+  if id.starts_with("clang-diagnostic-") {
+    return None;
+  }
+  let captures = CHECK.captures(id)?;
+  Some(
+    sarif::ReportingDescriptor::builder()
+      .id(id)
+      .help_uri(format!(
+        "https://clang.llvm.org/extra/clang-tidy/checks/{}/{}.html",
+        &captures[1], &captures[2]
+      ))
+      .build(),
+  )
+}
+
 fn process<R: BufRead>(reader: R) -> Result<sarif::Sarif> {
   let mut results = vec![];
   // Create an iterator over all the ClangTidyResult items
@@ -156,8 +180,19 @@ fn process<R: BufRead>(reader: R) -> Result<sarif::Sarif> {
     results.push(result);
   }
 
-  let tool_component: sarif::ToolComponent =
-    sarif::ToolComponent::builder().name("clang-tidy").build();
+  let mut seen = HashSet::new();
+  let rules: Vec<_> = results
+    .iter()
+    .filter_map(|result| result.rule_id.as_deref())
+    .filter(|&id| seen.insert(id))
+    .filter_map(rule_descriptor)
+    .collect();
+  let driver = sarif::ToolComponent::builder().name("clang-tidy");
+  let tool_component = if rules.is_empty() {
+    driver.build()
+  } else {
+    driver.rules(rules).build()
+  };
   let run = sarif::Run::builder()
     .tool(tool_component)
     .results(results)
@@ -195,4 +230,48 @@ pub fn parse_to_string<R: BufRead>(reader: R) -> Result<String> {
   let sarif = process(reader)?;
   let json = serde_json::to_string_pretty(&sarif)?;
   Ok(json)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use serde_json::{json, Value};
+
+  #[test]
+  fn links_unique_primary_checks() -> Result<()> {
+    let input = b"main.cpp:1:1: warning: name [readability-identifier-naming,other-alias]\n\
+                  main.cpp:2:1: warning: name [readability-identifier-naming]\n\
+                  main.cpp:3:1: warning: null [clang-analyzer-core.NullDereference]";
+    let report: Value = serde_json::from_str(&parse_to_string(&input[..])?)?;
+    let run = &report["runs"][0];
+    assert_eq!(run["results"][0]["ruleId"], "readability-identifier-naming");
+    assert_eq!(
+      run["tool"]["driver"]["rules"],
+      json!([
+        {
+          "id": "readability-identifier-naming",
+          "helpUri": "https://clang.llvm.org/extra/clang-tidy/checks/readability/identifier-naming.html"
+        },
+        {
+          "id": "clang-analyzer-core.NullDereference",
+          "helpUri": "https://clang.llvm.org/extra/clang-tidy/checks/clang-analyzer/core.NullDereference.html"
+        }
+      ])
+    );
+    Ok(())
+  }
+
+  #[test]
+  fn skips_diagnostics_and_missing_or_invalid_checks() -> Result<()> {
+    let input = b"main.cpp:1:1: error: invalid [clang-diagnostic-error]\n\
+                  main.cpp:2:1: warning: no check\n\
+                  main.cpp:3:1: warning: invalid [unknown]\n\
+                  main.cpp:4:1: warning: invalid [readability-]";
+    let report: Value = serde_json::from_str(&parse_to_string(&input[..])?)?;
+    let run = &report["runs"][0];
+    assert!(run["tool"]["driver"].get("rules").is_none());
+    assert_eq!(run["results"][0]["ruleId"], "clang-diagnostic-error");
+    assert_eq!(run["results"][1]["message"]["text"], "no check");
+    Ok(())
+  }
 }
